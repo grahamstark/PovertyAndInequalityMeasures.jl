@@ -269,3 +269,38 @@ end
     @test rs[1000] ≈ eq.deciles[10,3]
     @test rs[900] ≈ eq.deciles[9,3]
 end
+@testset "Decile Tests: units straddling boundaries" begin
+    # 3 units, weights 1,2,1: the middle one straddles the 50% boundary and is split.
+    d = DataFrame( w=[1.0,2.0,1.0], i=[1.0,2.0,3.0] )
+    b = binify( d, 2, :w, :i )
+    @test b[:,1] ≈ [0.5, 1.0]
+    @test b[:,4] ≈ [1.5, 2.5]   # (1+2)/2, (2+3)/2
+    @test b[1,3] ≈ 2.0          # the unit at the median
+    @test b[1,2] ≈ 3.0/8.0      # income below the median: 1*1 + 1*2, of 8
+    # the case from the old FIXME: one heavy unit spanning several bins
+    d = DataFrame( w=[22.0,1,1,1,1,1,1,1,1,1], i=[1.0,2,2,2,2,2,2,2,2,2] )
+    b = binify( d, 10, :w, :i )
+    @test b[:,1] ≈ collect(0.1:0.1:1.0)
+    @test b[1:7,4] ≈ fill( 1.0, 7 ) # 31 people, 3.1 per bin: the heavy unit fills 22/3.1 bins
+    @test b[8,4] ≈ (0.3*1 + 2.8*2)/3.1
+    @test b[9:10,4] ≈ [2.0, 2.0]
+    # every bin holds exactly 1/n of the population, so the bin means
+    # average back to the overall mean
+    for n in [5, 10, 50]
+        w = rand( 500 ) .* 1000
+        inc = randn( 500 ) .* 100 .+ 500
+        b = binify( DataFrame( w=w, i=inc ), n, :w, :i )
+        @test sum( b[:,4] )/n ≈ sum( w .* inc )/sum( w )
+        @test b[:,1] ≈ collect( 1:n ) ./ n
+    end
+    # if no unit's income rises, no bin's mean can rise (fails if boundary
+    # units are assigned wholly to one bin)
+    for trial in 1:20
+        w = rand( 300 ) .* 2000
+        inc = rand( 300 ) .* 1000
+        cut = inc .- (rand( 300 ) .< 0.3) .* rand( 300 ) .* 20
+        b1 = binify( DataFrame( w=w, i=inc ), 10, :w, :i )
+        b2 = binify( DataFrame( w=w, i=cut ), 10, :w, :i )
+        @test all( b2[:,4] .<= b1[:,4] .+ 1e-9 )
+    end
+end

@@ -522,62 +522,75 @@ function binify(
     return binifyinternal( data, numbins )
 end
 
-## FIXME this can go horribly wrong with small unbalanced numbers of rows -
-# try pop=[22,1,1,1,1,1,1,1,1,1 inc==[1,2,2,2,2,2,2,2,2,2]
+"""
+Split sorted, accumulated `data` (see `make_augmented`) into `numbins` groups of
+exactly equal population. A unit (household) whose weight straddles a boundary is
+split between the two groups in proportion, so every group holds exactly
+1/numbins of the population. Returns a numbins×4 matrix:
+
+1. cumulative population share at the top of the group (k/numbins);
+2. cumulative income share at the top of the group (a Lorenz curve point);
+3. the income of the unit at the top boundary of the group;
+4. the mean income in the group.
+
+Previously a straddling unit went wholly into the lower group, so group sizes
+varied with which units sat on the boundaries. That made comparisons of group
+means between two runs unreliable: e.g. the top decile's mean could rise when
+nobody's income did.
+"""
 function binifyinternal(
     data      :: Matrix,
     numbins   :: Integer ) :: Matrix
     T = eltype( data )
-    
     nrows = size( data )[1]
-    ncols = size( data )[2]
     out = zeros( T, numbins, 4 )
+    if nrows == 0
+        return out
+    end
     total_population = data[ nrows, POPN_ACCUM ]
     total_income = data[ nrows, INCOME_ACCUM ]
-    bin_size :: T = 1.0/numbins
-    bno = 0
-    thresh = bin_size
-    popsharelast = 0.0
-    incomelast = 0.0
-    incomeaccumlast = 0.0
-    incomeaccum = 0.0
-    # print( "total_population $total_population total_income $total_income \n")
-    lastincomeaccum = 0.0
-    lastpopnaccum = 0.0
+    binpop = total_population/numbins
+    tol = total_population*sqrt(eps(T)) # weight within this of a boundary counts as on it
+    bno = 1
+    popaccum = zero(T)
+    incomeaccum = zero(T)
+    bin_popn = zero(T)
+    bin_income = zero(T)
     for row in 1:nrows
-        income = data[row,INCOME]
-        incomeaccum = data[row,INCOME_ACCUM]/total_income
-        popshare = data[row,POPN_ACCUM]/total_population
-        if popshare ≈ thresh
-            bno += 1
-            out[bno,1] = popshare
-            out[bno,2] = incomeaccum
-            out[bno,3] = income
-
-            out[bno,4] = (data[row,INCOME_ACCUM] - lastincomeaccum)/(data[row,POPN_ACCUM] - lastpopnaccum)
-            lastincomeaccum = data[row,INCOME_ACCUM]
-            lastpopnaccum = data[row,POPN_ACCUM] # average in that decile
-            # print( "row $row popshare $popshare ≈ thresh $thresh incomeaccum $incomeaccum \n")
-            thresh += bin_size
-        elseif( popsharelast < thresh ) && ( popshare > thresh)
-            bno += 1
-            # print( "row $row popsharelast $popsharelast thresh $thresh popshare $popshare\n" )
-            pgap = popshare - popsharelast
-            p1 = (thresh - popsharelast)
-            p2 = (popshare - thresh)
-            out[bno,1] = ((popshare*p2)+(popsharelast*p1))/pgap
-            out[bno,2] = ((incomeaccum*p2)+(incomeaccumlast*p1))/pgap
-            out[bno,3] = ((income*p2)+(incomelast*p1))/pgap
-            # 
-            out[bno,4] = (data[row,INCOME_ACCUM]- lastincomeaccum)/(data[row,POPN_ACCUM] - lastpopnaccum)
-            lastincomeaccum = data[row,INCOME_ACCUM]
-            lastpopnaccum = data[row,POPN_ACCUM] # average in that decile
-            thresh += bin_size
+        w = data[row,WEIGHT]
+        x = data[row,INCOME]
+        remaining = w
+        while (remaining > 0) && (bno <= numbins)
+            room = bno*binpop - popaccum # population still needed to fill this bin
+            if (bno == numbins) || (remaining < room - tol)
+                take = remaining # all of what's left of this unit fits in this bin
+            else
+                take = max( room, zero(T)) # fill this bin; the rest goes in the next
+            end
+            popaccum += take
+            incomeaccum += take*x
+            bin_popn += take
+            bin_income += take*x
+            remaining -= take
+            if remaining <= tol
+                remaining = zero(T)
+            end
+            if (bno < numbins) && (take == max( room, zero(T)))
+                # bin full: record it and move on
+                out[bno,1] = bno/numbins
+                out[bno,2] = incomeaccum/total_income
+                out[bno,3] = x
+                out[bno,4] = bin_popn > 0 ? bin_income/bin_popn : x
+                bno += 1
+                bin_popn = zero(T)
+                bin_income = zero(T)
+            end
         end
-        popsharelast = popshare
-        incomelast = income
-        incomeaccumlast = incomeaccum
     end
+    out[numbins,1] = one(T)
+    out[numbins,2] = incomeaccum/total_income
+    out[numbins,3] = data[nrows,INCOME]
+    out[numbins,4] = bin_popn > 0 ? bin_income/bin_popn : data[nrows,INCOME]
     return out
 end
 
