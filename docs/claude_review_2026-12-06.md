@@ -237,3 +237,44 @@ These citations are given from memory, apart from those already in the package's
 - Sen, Amartya. "Poverty: An Ordinal Approach to Measurement." *Econometrica* 44, no. 2 (1976): 219–31.
 - Shorrocks, Anthony F. "Revisiting the Sen Poverty Index." *Econometrica* 63, no. 5 (1995): 1225–30.
 - Watts, Harold W. "An Economic Definition of Poverty." In *On Understanding Poverty*, edited by Daniel P. Moynihan. Basic Books, 1968.
+
+## Further reading
+
+Like the references above, these are given from memory. Check them before citing.
+
+### General textbooks
+
+These go alongside Cowell and Haughton & Khandker.
+
+- **Lambert, Peter J. *The Distribution and Redistribution of Income*.** 3rd ed. Manchester University Press, 2001. Concentration curves, Kakwani and Reynolds–Smolensky, how the Gini breaks down into redistribution and reranking, and dominance. The best next book for tax-benefit work.
+- **Duclos, Jean-Yves, and Abdelkrim Araar. *Poverty and Equity: Measurement, Policy and Estimation with DAD*.** Springer/IDRC, 2006. Covers almost every measure in the package and in "Measures worth adding". Unusually careful about estimating them from weighted survey data and computing standard errors.
+- **Foster, James, Suman Seth, Michael Lokshin, and Zurab Sajaia. *A Unified Approach to Measuring Poverty and Inequality*.** World Bank, 2013. The ADePT handbook.
+- **Jenkins, Stephen P., and Philippe Van Kerm. "The Measurement of Economic Inequality."** In *The Oxford Handbook of Economic Inequality*, edited by Wiemer Salverda, Brian Nolan, and Timothy M. Smeeding. Oxford University Press, 2009. A good short survey.
+
+### Poverty indices
+
+- **Zheng, Buhong. "Aggregate Poverty Measures."** *Journal of Economic Surveys* 11, no. 2 (1997): 123–62. Surveys the axioms and compares Sen, SST, Watts, Clark–Hemming–Ulph/Chakravarty, Takayama, FGT and others.
+- **Shorrocks (1995)** and **Osberg & Xu (2000)**, listed under References. Osberg & Xu write SST as headcount × average gap among the poor × (1 + Gini of the gaps). That is what the code meant to do, and it shows where the extra headcount factor in Bug 1 came from.
+- **Jenkins & Lambert (1997)**, listed under References, for TIP curves.
+
+### Weighted data and estimation
+
+- **Lerman, Robert I., and Shlomo Yitzhaki. "Improving the Accuracy of Estimates of Gini Coefficients."** *Journal of Econometrics* 42, no. 1 (1989): 43–47. Weighted Gini computed from the ranks, including how ties are handled.
+- **Binder, David A., and Milorad S. Kovacevic. "Estimating Some Measures of Income Inequality from Survey Data: An Application of the Estimating Equations Approach."** *Survey Methodology* 21, no. 2 (1995): 137–45. Variance estimates for the Gini and similar measures under a complex survey design.
+- **Davidson, Russell, and Jean-Yves Duclos. "Statistical Inference for Stochastic Dominance and for the Measurement of Poverty and Inequality."** *Econometrica* 68, no. 6 (2000): 1435–64.
+
+### Zeros, negatives and extreme values
+
+- **Chen, Chau-Nan, Tien-Wang Tsaur, and Tong-Shieng Rhai. "The Gini Coefficient and Negative Income."** *Oxford Economic Papers* 34, no. 3 (1982): 473–78.
+- **Raffinetti, Emanuela, Elena Siletti, and Achille Vernizzi. "On the Gini Coefficient Normalization When Attributes with Negative Values Are Considered."** *Statistical Methods & Applications* 24 (2015): 507–21.
+- **Cowell, Frank A., and Emmanuel Flachaire. "Income Distribution and Inequality Measurement: The Problem of Extreme Values."** *Journal of Econometrics* 141, no. 2 (2007): 1044–72. Explains why measures that use the log or a negative power of income (Theil L, Atkinson with ε ≥ 1, Watts, GE(α ≤ 0)) react so strongly to tiny incomes. That is the problem behind Bugs 2 and 3.
+- **Department for Work and Pensions. *Households Below Average Income: Quality and Methodology Information Report*.** Published with each release. Sets out the official UK conventions for negative and very low incomes.
+
+### Other measures in "Measures worth adding"
+
+- **Atkinson, Anthony B. "On the Measurement of Inequality."** *Journal of Economic Theory* 2, no. 3 (1970): 244–63. The source for the Atkinson index and the equally distributed equivalent income.
+- **Wolfson, Michael C. "When Inequalities Diverge."** *American Economic Review* 84, no. 2 (1994): 353–58. Polarisation.
+- **Duclos, Jean-Yves, Joan Esteban, and Debraj Ray. "Polarization: Concepts, Measurement, Estimation."** *Econometrica* 72, no. 6 (2004): 1737–72.
+- **Alkire, Sabina, and James Foster. "Counting and Multidimensional Poverty Measurement."** *Journal of Public Economics* 95, no. 7–8 (2011): 476–87.
+
+If you read only two: Lambert for the redistribution measures, and Duclos & Araar for estimating everything from weighted survey data.
