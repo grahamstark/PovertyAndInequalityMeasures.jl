@@ -278,3 +278,43 @@ These go alongside Cowell and Haughton & Khandker.
 - **Alkire, Sabina, and James Foster. "Counting and Multidimensional Poverty Measurement."** *Journal of Public Economics* 95, no. 7–8 (2011): 476–87.
 
 If you read only two: Lambert for the redistribution measures, and Duclos & Araar for estimating everything from weighted survey data.
+
+## Standard errors without bootstrapping
+
+Added after the review, in answer to a question. Like the reading list, these sources are given from memory, so check them before relying on them.
+
+The main alternative to the bootstrap is **linearisation**, also called the delta method or the influence-function approach. Eurostat uses it for its official poverty and inequality statistics. There are also older direct formulas for particular measures.
+
+### How linearisation works
+
+For each observation, you work out an influence value z_i: roughly, how much that observation shifts the measure. The measure's variance is then approximately the variance of the weighted total Σ wᵢzᵢ. A total is the easiest thing in survey sampling to get a variance for, and the standard formulas for a total already allow for strata and clustering.
+
+- **FGT measures** are weighted means, so z_i is almost immediate. A relative poverty line such as 60% of the median is itself estimated, which adds an extra term involving the income density at the line. See Berger & Skinner, "Variance Estimation for a Low Income Proportion", *Journal of the Royal Statistical Society C* (2003), and Preston, *Journal of Official Statistics* (1995).
+- **Gini, quintile share ratio, Theil, GE and Atkinson** all have known influence functions:
+  - Deville, "Variance Estimation for Complex Statistics and Estimators: Linearization and Residual Techniques", *Survey Methodology* (1999), gives the general method.
+  - Osier, "Variance Estimation for Complex Indicators of Poverty and Inequality Using Linearization Techniques", *Survey Research Methods* (2009), works through the Eurostat measures.
+  - Binder & Kovacevic (1995), in "Further reading", does the same through estimating equations.
+- **Calibrated weights fit in neatly.** If the weights came from calibration, as SurveyDataWeighting produces them, you regress z on the calibration variables and use the residuals in place of z (Deville & Särndal 1992). The variance falls, often by a lot, because calibration removes the part of the variation the targets explain. This would make a natural follow-on to SurveyDataWeighting.jl.
+
+### Formulas for particular measures (simple random sampling)
+
+- Kakwani, "Statistical Inference in the Measurement of Poverty", *Review of Economics and Statistics* (1993), covers FGT, Sen and Watts.
+- Bishop, Formby & Zheng (1997) cover the Sen index.
+- For the Gini:
+  - Yitzhaki's jackknife shortcut, *Journal of Business & Economic Statistics* (1991);
+  - Ogwang's regression trick (2000);
+  - Davidson, "Reliable Inference for the Gini Index", *Journal of Econometrics* (2009). Davidson also points out that the usual asymptotic intervals cover badly in heavy-tailed samples.
+
+### Other replication methods
+
+The jackknife and balanced repeated replication resample like the bootstrap, but are often cheaper and better understood for stratified, clustered designs. If you do bootstrap, the Rao–Wu rescaling bootstrap is the version that respects the survey design.
+
+### Practical points
+
+1. **Without the sample design, every method is optimistic.** The FRS is a clustered, stratified sample, so formulas or a bootstrap that treat it as a simple random sample understate the error. You need the primary sampling unit (PSU) and stratum for each household. It is not certain that the End User Licence version includes them, but DWP publishes design factors that could be used to scale up the simple-random-sampling errors.
+2. **Existing implementations to check against:**
+   - R's **convey** package does linearised standard errors for most of these measures, with full survey design. It would be an excellent reference for tests.
+   - **laeken** and **vardpoor** in R.
+   - **DASP**, the Stata package by Araar & Duclos.
+
+Linearised standard errors would suit this package well. Most of the influence functions are only a few lines once the measure itself is computed. The new code would then just need an optional cluster/stratum argument.
