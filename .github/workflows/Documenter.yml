@@ -1,19 +1,37 @@
-name: Documenter
+name: Documentation
+
 on:
   push:
-    branches: [master]
-    tags: [v*]
+    branches:
+      - master
+    tags: ['*']
   pull_request:
+  workflow_dispatch:
+
+concurrency:
+  # Cancel an earlier run on the same branch or PR if a new one starts.
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
-  Documenter:
-    permissions:
-      contents: write
-    name: Documentation
+  docs:
+    name: Build and deploy documentation
     runs-on: ubuntu-latest
+    permissions:
+      # needed to push the built site to the gh-pages branch
+      contents: write
+      statuses: write
     steps:
-      - uses: actions/checkout@v2
-      - uses: julia-actions/julia-buildpkg@v1
-      - uses: julia-actions/julia-docdeploy@v1
+      - uses: actions/checkout@v4
+      # The runner image no longer comes with Julia, so install it. Julia 1.11
+      # or later is needed for the [sources] section of docs/Project.toml.
+      - uses: julia-actions/setup-julia@v2
+        with:
+          version: '1'
+      - uses: julia-actions/cache@v2
+      - name: Install dependencies
+        run: julia --project=docs -e 'using Pkg; Pkg.instantiate()'
+      - name: Build and deploy
+        run: julia --project=docs docs/make.jl
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
