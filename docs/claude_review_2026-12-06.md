@@ -119,6 +119,8 @@ Never quietly mix the two populations. With this policy, the Theil decomposition
 
 For poverty gaps, another common choice is to treat negative incomes as zero, so that no one's gap can be more than 100% of the line.
 
+*This policy was revised on 7 December 2026, once comparisons between model runs were taken into account. The original is kept here so the reasoning can be followed: see "Zero and negative incomes when comparing runs" at the end of this review.*
+
 ## Weighted data
 
 The weights are treated as frequency weights, which is right for point estimates.
@@ -318,3 +320,67 @@ The jackknife and balanced repeated replication resample like the bootstrap, but
    - **DASP**, the Stata package by Araar & Duclos.
 
 Linearised standard errors would suit this package well. Most of the influence functions are only a few lines once the measure itself is computed. The new code would then just need an optional cluster/stratum argument.
+
+## Zero and negative incomes when comparing runs
+
+Added on 7 December 2026. This section adds to the "Suggested policy" earlier in the review rather than replacing it, so that the reasoning can be followed. It went through three stages.
+
+### Stage 1: the problem
+
+Scotben results are mostly comparisons between at least two runs of the model, a base and one or more reforms, on the same households. One run may produce more zero or negative incomes than another.
+
+The earlier policy offered "positive incomes only, computed consistently" as an option. Running each scenario twice (full sample, then positives only) does not by itself solve the problem. If each run drops its *own* non-positive incomes, base and reform are measured on different populations, and the results can be perverse. For example, a reform that pushes a poor household from £5 a week to −£2 removes it from Theil L. Measured inequality can then fall because someone got poorer.
+
+This happens in practice. Benefits cannot be negative, but council tax and, for AHC, housing costs are subtracted from net income. So reforms to council tax, council tax reduction or housing support change how many incomes are negative.
+
+### Stage 2: Claude's first answer
+
+Claude suggested three options, from best to worst.
+
+1. **The same floor in every run.** Set any income below a small floor to the floor, using the same floor in every scenario, and keep every household. Report two or three floors as a sensitivity check (Cowell & Flachaire 2007).
+2. **A fixed population**, chosen before looking at reform results. For example, exclude households with non-positive income in any scenario being compared.
+3. **Headline measures that do not need positive incomes**, such as Gini and FGT. Theil L, Atkinson ε ≥ 1 and Watts would be secondary measures, computed with option 1.
+
+Claude recommended options 1 and 3 together, plus diagnostics: the weighted count of non-positive incomes in each run, and the number of households that crossed zero.
+
+### Stage 3: the design adopted
+
+Graham objected to floors:
+
+> I worry about putting floors in because you could easily imagine e.g. cutting benefits from self-employed people who are making losses & I dislike the idea of saying their position hasn't changed (is that what setting a floor would do?).
+
+That is what a floor does. Suppose a self-employed household is at −£20 a week before the reform and −£60 after. With a floor of £1, both runs record £1, so the log-based measures record no change. A floor only records a change for households that start above it.
+
+Graham proposed instead:
+
+1. run Scotben on the full sample;
+2. compute every measure that can handle negative incomes on all the output;
+3. in Scotben, take the subset of households whose income is positive in **every** run, and compute the remaining measures on that subset.
+
+This is Claude's option 2, with the population chosen as "positive in all runs". It is better than the floor. No incomes are invented. The measures that can handle negatives see everyone, including the loss-making households. The other measures are honestly limited to a group that can be described, and that group is the same in every run.
+
+Points to settle when building it:
+
+1. **Which measures go in which group.** This isn't quite "supports negatives or not":
+   - **Full sample:**
+     - headcount, FGT gap measures;
+     - Sen–Shorrocks–Thon: the gaps are always ≥ 0, so their Gini is fine;
+     - Gini of the whole distribution, which is fine while total income is positive;
+     - Hoover, Palma, the median and percentiles.
+   - **Positive subset:** Theil L and T, every GE(α), every Atkinson ε, Watts and time to exit.
+   - **Sen also belongs in the subset.** It uses the Gini of incomes *among the poor*. Where many of the poor have negative incomes, their total income can be near zero or negative, and then that Gini makes no sense.
+   - **Theil T, GE(α > 0) and Atkinson with ε < 1** cope with zeros but not negatives, so they belong in the subset too.
+2. **FGT with negative incomes.** With income y below zero, the gap (z − y)/z is greater than 1. Many implementations cap y at 0, which is a floor again. Leaving the gap uncapped fits the objection to floors: FGT(1) and FGT(2) then grow as losses deepen. That is what makes the full-sample results show the self-employed example. Check what the code does now, and state the choice in the docs.
+3. **The subset depends on which runs are included.** Adding a scenario can shrink the subset, and then earlier results for the subset measures change. Either fix the set of runs for each piece of analysis, or report the subset's definition and size alongside every result.
+4. **Near-zero positive incomes.** An income of £0.50 a week is positive, but it can still dominate Theil L and Watts. A small positive threshold for joining the subset is one option. It only excludes households, and doesn't change anyone's income. Either way, report how sensitive the results are.
+5. **Diagnostics to report with every comparison:**
+   - the weighted share of the population in the subset;
+   - the number of households that are positive in the base run but not in the reform. These are the households the reform pushed out of view of the subset measures.
+6. **It works with bootstrapping.** Membership of the subset is a fixed property of each household, worked out across runs, so it doesn't depend on the weights. In each replicate, compute the subset measures over the resampled households that are in the subset, with the same calibrated weights. Don't recalibrate to the subset.
+
+### What this means for the package
+
+- **Subset-only measures throw an exception** if they are given any non-positive income. If Scotben forgets to take the subset, the program dies rather than reporting nonsense. This keeps the error-by-default rule from the original policy.
+- **`make_inequality` should be split.** At present it computes everything in one call. It should become a function that is safe with negatives and one that needs positive incomes, or take a keyword saying which group of measures to compute. The same goes for Sen, Watts and time to exit in `make_poverty`.
+- **The `floor` option is dropped.** The "positive incomes only" option is also dropped from the package, because taking the subset across runs is Scotben's job.
+- **An optional helper**, such as `positive_in_all(incomes)`, could return the subset mask from a matrix of incomes with one column per run.
