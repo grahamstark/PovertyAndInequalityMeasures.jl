@@ -1,715 +1,781 @@
+"""
+    PovertyAndInequalityMeasures
+
+Poverty and inequality measures from weighted sample data, such as the
+output of a tax-benefit microsimulation model.
+
+The measures are split into two groups, because some of them are not
+defined when any income is zero or negative:
+
+| Function | Measures | Incomes allowed |
+|---|---|---|
+| [`make_poverty`](@ref) | headcount, poverty gap, Foster–Greer–Thorbecke, Sen–Shorrocks–Thon | any |
+| [`make_poverty_positive`](@ref) | Watts, Sen | positive only |
+| [`make_inequality`](@ref) | Gini, Hoover, Palma, median, deciles | any (total income must be positive) |
+| [`make_inequality_positive`](@ref) | Theil L and T, generalised entropy, Atkinson | positive only |
+
+The `_positive` functions throw an exception if they are given any zero or
+negative income. When comparing model runs, compute them on the households
+whose income is positive in every run: see [`positive_in_all`](@ref).
+
+Every failure throws an exception: bad input, undefined measures, and
+negative weights. Nothing is skipped silently. Every result has a
+`diagnostics` field (an [`InputDiagnostics`](@ref)) saying how many rows were
+used, how many were skipped as missing, and how many had zero or negative
+incomes.
+
+Two results of the same type can be compared with `a ≈ b`, which compares
+every measure but ignores `diagnostics`.
+"""
 module PovertyAndInequalityMeasures
 
-using Base: Real
-using IterableTables
-using IteratorInterfaceExtensions
-using TableTraits
-using DataFrames
-
+using Tables
 
 export DEFAULT_ATKINSON_ES, DEFAULT_ENTROPIES, DEFAULT_FGT_ALPHAS
-export make_gini, make_poverty, make_inequality, binify, add_decomposed_theil
-export PovertyMeasures, InequalityMeasures, ineqs_equal, povs_equal
+export InputDiagnostics
+export PovertyMeasures, PovertyMeasuresPositive
+export InequalityMeasures, InequalityMeasuresPositive
+export make_poverty, make_poverty_positive
+export make_inequality, make_inequality_positive
+export make_gini, binify, add_decomposed_theil
+export positive_in_all, time_to_exit
 
-const WEIGHT          = 1
-const INCOME          = 2
-const WEIGHTED_INCOME = 3
-const POPN_ACCUM      = 4
-const INCOME_ACCUM    = 5
-const DEFAULT_FGT_ALPHAS = [ 0.0, 0.50, 1.0, 1.50, 2.0, 2.5 ];
-const DEFAULT_ATKINSON_ES = [ 0.25, 0.50, 0.75, 1.0, 1.25, 1.50, 1.75, 2.0, 2.25 ];
-const DEFAULT_ENTROPIES = [ 1.25, 1.50, 1.75, 2.0, 2.25, 2.5 ];
+"""
+Default values of α for the Foster–Greer–Thorbecke measures. α = 0 is the
+headcount and α = 1 the poverty gap.
+"""
+const DEFAULT_FGT_ALPHAS = [0.0, 0.5, 1.0, 1.5, 2.0, 2.5]
 
-mutable struct PovertyMeasures{T<:Real}
-    headcount :: T
-    gap :: T
-    watts :: T
-    sen :: T
-    shorrocks :: T
-    fgt_alphas :: Vector{T}
-    foster_greer_thorndyke :: Vector{T}
-    time_to_exit :: T
-    gini_amongst_poor :: T
-    poverty_gap_gini :: T
-end
+"Default inequality-aversion parameters ε for the Atkinson indices."
+const DEFAULT_ATKINSON_ES = [0.25, 0.50, 0.75, 1.0, 1.25, 1.50, 1.75, 2.0, 2.25]
 
+"Default values of α for the generalised entropy indices."
+const DEFAULT_ENTROPIES = [1.25, 1.50, 1.75, 2.0, 2.25, 2.5]
 
-function povs_equal( p1 :: PovertyMeasures, p2 :: PovertyMeasures ) :: Bool
-    return (p1.headcount ≈ p2.headcount) &&
-        (p1.gap ≈ p2.gap) &&
-        (p1.watts ≈ p2.watts) &&
-        (p1.sen ≈ p2.sen) &&
-        (p1.shorrocks ≈ p2.shorrocks) &&
-        (p1.fgt_alphas ≈ p2.fgt_alphas) &&
-        (p1.foster_greer_thorndyke ≈ p2.foster_greer_thorndyke) &&
-        (p1.time_to_exit ≈ p2.time_to_exit) &&
-        (p1.gini_amongst_poor ≈ p2.gini_amongst_poor) &&
-        (p1.poverty_gap_gini ≈ p2.poverty_gap_gini)
-end
+"""
+    InputDiagnostics
 
+What was found in the input data. Every result struct has one, in its
+`diagnostics` field.
 
-mutable struct InequalityMeasures{T<:Real}
-    atkinson_es :: Vector{T}
-    atkinson :: Vector{T}
-    generalised_entropy_alphas :: Vector{T}
-    generalised_entropy :: Vector{T}
-    hoover :: T
-    theil_l :: T
-    theil_t :: T
-    
-    gini :: T
-    palma :: T
-    median :: T
-    total_income :: T
-    average_income :: T
-    total_population :: T
-    deciles :: Matrix{T}
-    negative_or_zero_income_count :: Real
-end
+* `n_rows`: rows supplied;
+* `n_missing`: rows left out because the weight or income was `missing`. This
+  is only ever non-zero with `skip_missing=true`; otherwise missing values throw;
+* `n_used`: rows used (`n_rows - n_missing`);
+* `n_zero_weight`: rows used that have a weight of zero;
+* `n_negative_income`, `n_zero_income`: rows used with negative or zero income;
+* `population`: the sum of the weights used;
+* `negative_income_population`, `zero_income_population`: the weighted
+  population with negative or zero income.
 
-function ineqs_equal( i1 :: InequalityMeasures, i2 :: InequalityMeasures; include_populations :: Bool = true ) :: Bool
-    eq = ( i1.atkinson_es ≈ i2.atkinson_es ) &&
-        ( i1.atkinson ≈ i2.atkinson ) &&
-        ( i1.generalised_entropy_alphas ≈ i2.generalised_entropy_alphas ) &&
-        ( i1.generalised_entropy ≈ i2.generalised_entropy ) &&
-        ( i1.hoover ≈ i2.hoover ) &&
-        ( i1.theil_l ≈ i2.theil_l ) &&
-        ( i1.theil_t ≈ i2.theil_t ) &&
-        ( i1.gini ≈ i2.gini ) &&
-        ( i1.palma ≈ i2.palma ) &&
-        ( i1.median ≈ i2.median )
-    
-    if include_populations
-        eq2 = ( i1.total_income ≈ i2.total_income ) &&
-        ( i1.average_income ≈ i2.average_income ) &&
-        ( i1.total_population ≈ i2.total_population ) &&
-        ( i1.deciles ≈ i2.deciles )
-        eq = eq && eq2
-    end
-    return eq
-end
-
-#
-# FIXME this shouldn't need to return a copy!
-#
-function sortAndAccumulate( 
-    aug :: Matrix, sort_data :: Bool, nrows :: Integer )
-    if sort_data
-        aug = sortslices( aug, alg=QuickSort, dims=1,lt=((x,y)->isless(x[INCOME],y[INCOME])))
-    end
-    cumulative_weight = 0.0
-    cumulative_income = 0.0
-    for row in 1:nrows
-            cumulative_weight += aug[row,WEIGHT]
-            cumulative_income += aug[row,WEIGHTED_INCOME]
-            aug[row,POPN_ACCUM] = cumulative_weight
-            aug[row,INCOME_ACCUM] = cumulative_income
-    end
-    return aug
-end # sortAndAccumulate
-
-
-"
-internal function that makes a sorted array
-with cumulative income and population added
-"
-function make_augmented(
-    data,
-    weightcol :: Symbol,
-    incomecol :: Symbol
-    ;
-    sort_data  :: Bool = true,
-    delete_negatives :: Bool = false ) :: Matrix
-    @assert TableTraits.isiterabletable( data ) "data needs to implement IterableTables"
-    data = DataFrame(data) # this just makes iteration&handling missings easier
-    T = eltype( data[!,incomecol] )
-    if ! ( T <: AbstractFloat )
-	    T = Float64 # jam on some real type regardless of the datatype of the frame if not some type of real
-    end
-	# better if int then float otherwise leave 
-    # 
-    # iter = IteratorInterfaceExtensions.getiterator(data)
-    nrows = size(data)[1]
-    aug = zeros( T, nrows, 5 )
-    r = 0
-    for row in eachrow(data)
-        if ( ismissing( row[weightcol])) || ( ismissing( row[incomecol])) ||
-            ( delete_negatives && row[incomecol] < 0.0 )
-            ;
-        else
-            r += 1
-            aug[r,WEIGHT] = T(row[weightcol]) 
-            aug[r,INCOME] = T(row[incomecol])
-            aug[r,WEIGHTED_INCOME] = aug[r,WEIGHT]*aug[r,INCOME]
-        end # not missing or negative
-    end
-    aug = aug[1:r,:]
-    return sortAndAccumulate( aug, sort_data, r )
-end
-
-"
-internal function that makes a sorted array
-with cumulative income and population added
-"
-function make_augmented(
-    data            :: Matrix,
-    weightpos       :: Integer = 1,
-    incomepos       :: Integer = 2;
-
-    sort_data        :: Bool = true,
-    delete_negatives :: Bool = false ) :: Matrix
-    T = eltype( data )
-    if ! ( T <: AbstractFloat )
-	    T = Float64 # jam on some real type regardless of the datatype of the data matrix if not some type of real
-    end
-
-    nrows = size( data )[1]
-    aug = zeros( T, nrows, 5 )
-    r = 0
-    for row in 1:nrows
-        if( delete_negatives && data[row,incomepos] < 0.0 )
-            ;
-        else
-            r += 1
-            aug[r,WEIGHT] = data[row,weightpos]
-            aug[r,INCOME] = data[row,incomepos]
-            aug[r,WEIGHTED_INCOME] = data[row,incomepos]*data[row,weightpos]
-        end # not neg or negs accepted
-    end # row loop
-    return sortAndAccumulate( aug[1:r,:], sort_data, r )
-    # return aug[1:r,:]
+Negative weights, and non-finite weights or incomes, are never counted here:
+they always throw an `ArgumentError`.
+"""
+struct InputDiagnostics
+    n_rows :: Int
+    n_missing :: Int
+    n_used :: Int
+    n_zero_weight :: Int
+    n_negative_income :: Int
+    n_zero_income :: Int
+    population :: Float64
+    negative_income_population :: Float64
+    zero_income_population :: Float64
 end
 
 """
-calculate a Gini coefficient on one of our sorted arrays
+    PovertyMeasures
+
+Poverty measures that are defined for any income, including zero and negative
+incomes. Returned by [`make_poverty`](@ref).
+
+* `line`: the poverty line used;
+* `headcount`: the share of the population with income below the line;
+* `gap`: the poverty gap, the population mean of `(line - y)/line` over the
+  poor (zero for the non-poor). Equal to FGT(1);
+* `fgt_alphas`, `foster_greer_thorbecke`: the FGT measures, one for each α.
+  The normalised gap is *not* capped at 1: someone with negative income has a
+  gap of more than 100% of the line, so deeper losses show up in FGT(α > 0);
+* `poverty_gap_gini`: the Gini coefficient of the poverty gaps over the whole
+  population, with zero gaps for the non-poor;
+* `shorrocks`: the Sen–Shorrocks–Thon index, `gap * (1 + poverty_gap_gini)`;
+* `diagnostics`: see [`InputDiagnostics`](@ref).
 """
-function make_gini( data :: Matrix ) :: Real
+struct PovertyMeasures
+    line :: Float64
+    headcount :: Float64
+    gap :: Float64
+    fgt_alphas :: Vector{Float64}
+    foster_greer_thorbecke :: Vector{Float64}
+    poverty_gap_gini :: Float64
+    shorrocks :: Float64
+    diagnostics :: InputDiagnostics
+end
+
+"""
+    PovertyMeasuresPositive
+
+Poverty measures that are only defined when every income is positive.
+Returned by [`make_poverty_positive`](@ref).
+
+* `line`: the poverty line used;
+* `watts`: the Watts index, the population mean of `log(line/y)` over the poor;
+* `gini_amongst_poor`: the Gini coefficient of the incomes of the poor;
+* `sen`: the Sen index, `H*Gp + PG*(1 - Gp)`, with the headcount `H` and
+  gap `PG` computed on the same (positive-income) population;
+* `diagnostics`: see [`InputDiagnostics`](@ref).
+
+For Morduch's average exit time, see [`time_to_exit`](@ref).
+"""
+struct PovertyMeasuresPositive
+    line :: Float64
+    watts :: Float64
+    gini_amongst_poor :: Float64
+    sen :: Float64
+    diagnostics :: InputDiagnostics
+end
+
+"""
+    InequalityMeasures
+
+Inequality measures and summaries that are defined for any income, provided
+total income is positive. Returned by [`make_inequality`](@ref).
+
+* `gini`: the Gini coefficient. With negative incomes it can exceed 1;
+* `hoover`: the Hoover (Robin Hood) index;
+* `palma`: the income share of the top 10% over that of the bottom 40%;
+* `median`: the income of the person at the 50% point of the weighted
+  population (no interpolation: for incomes 10, 20, 30, 40 with equal weights
+  it is 20);
+* `total_income`, `average_income`, `population`;
+* `deciles`: a 10×4 matrix from [`binify`](@ref);
+* `diagnostics`: see [`InputDiagnostics`](@ref).
+"""
+struct InequalityMeasures
+    gini :: Float64
+    hoover :: Float64
+    palma :: Float64
+    median :: Float64
+    total_income :: Float64
+    average_income :: Float64
+    population :: Float64
+    deciles :: Matrix{Float64}
+    diagnostics :: InputDiagnostics
+end
+
+"""
+    InequalityMeasuresPositive
+
+Inequality measures that are only defined when every income is positive.
+Returned by [`make_inequality_positive`](@ref).
+
+* `atkinson_es`, `atkinson`: Atkinson indices, one for each ε;
+* `generalised_entropy_alphas`, `generalised_entropy`: GE(α), one for each α.
+  GE(0) is Theil L, GE(1) is Theil T and GE(2) is half the squared
+  coefficient of variation;
+* `theil_l`, `theil_t`: the Theil indices (mean log deviation, and Theil's T);
+* `total_income`, `average_income`, `population`: needed for decomposition;
+  see [`add_decomposed_theil`](@ref);
+* `diagnostics`: see [`InputDiagnostics`](@ref).
+"""
+struct InequalityMeasuresPositive
+    atkinson_es :: Vector{Float64}
+    atkinson :: Vector{Float64}
+    generalised_entropy_alphas :: Vector{Float64}
+    generalised_entropy :: Vector{Float64}
+    theil_l :: Float64
+    theil_t :: Float64
+    total_income :: Float64
+    average_income :: Float64
+    population :: Float64
+    diagnostics :: InputDiagnostics
+end
+
+const MeasureStruct = Union{PovertyMeasures, PovertyMeasuresPositive,
+                            InequalityMeasures, InequalityMeasuresPositive}
+
+# Two results of the same type are approximately equal (`a ≈ b`) if every
+# measure is, ignoring `diagnostics`. Keyword arguments are passed on to
+# `isapprox` for each field.
+function Base.isapprox(a::T, b::T; kwargs...) where {T<:MeasureStruct}
+    for f in fieldnames(T)
+        f == :diagnostics && continue
+        isapprox(getfield(a, f), getfield(b, f); kwargs...) || return false
+    end
+    return true
+end
+
+# ---------------------------------------------------------------------------
+# input handling
+# ---------------------------------------------------------------------------
+
+# Internal: weights and incomes, as Float64, sorted by income (ascending),
+# with diagnostics.
+struct SortedData
+    w :: Vector{Float64}
+    y :: Vector{Float64}
+    diagnostics :: InputDiagnostics
+end
+
+# Pick out the weight and income columns. Data can be a vector of incomes
+# (with optional `weights`), a matrix (with column numbers), or a Tables.jl
+# table (with column names).
+function get_columns(data::AbstractVector; weights, weightcol, incomecol)
+    if !(isnothing(weightcol) && isnothing(incomecol))
+        throw(ArgumentError("`weightcol` and `incomecol` are for a matrix or table. With a vector of incomes, pass the weights as `weights`."))
+    end
+    w = isnothing(weights) ? fill(1.0, length(data)) : weights
+    if length(w) != length(data)
+        throw(DimensionMismatch("there are $(length(data)) incomes but $(length(w)) weights"))
+    end
+    return w, data
+end
+
+function get_columns(data::AbstractMatrix; weights, weightcol, incomecol)
+    isnothing(weights) || throw(ArgumentError("with a matrix, give the column holding the weights as `weightcol`, not `weights`."))
+    wc = something(weightcol, 1)
+    ic = something(incomecol, 2)
+    (wc isa Integer && ic isa Integer) || throw(ArgumentError("with a matrix, `weightcol` and `incomecol` must be column numbers"))
+    ncols = size(data, 2)
+    for c in (wc, ic)
+        1 <= c <= ncols || throw(ArgumentError("column $c is out of range: the matrix has $ncols columns"))
+    end
+    return view(data, :, wc), view(data, :, ic)
+end
+
+function get_columns(data; weights, weightcol, incomecol)
+    Tables.istable(data) || throw(ArgumentError("data must be a vector of incomes, a matrix, or a Tables.jl table (such as a DataFrame); got a $(typeof(data))"))
+    isnothing(weights) || throw(ArgumentError("with a table, give the name of the weight column as `weightcol`, not `weights`."))
+    if isnothing(weightcol) || isnothing(incomecol)
+        throw(ArgumentError("with a table, give the names of both columns, as `weightcol` and `incomecol`"))
+    end
+    cols = Tables.columns(data)
+    return Tables.getcolumn(cols, Symbol(weightcol)), Tables.getcolumn(cols, Symbol(incomecol))
+end
+
+function sorted_data(data; weights = nothing, weightcol = nothing, incomecol = nothing,
+                     skip_missing::Bool = false) :: SortedData
+    wcol, ycol = get_columns(data; weights, weightcol, incomecol)
+    n = length(ycol)
+    length(wcol) == n || throw(DimensionMismatch("there are $n incomes but $(length(wcol)) weights"))
+    n > 0 || throw(ArgumentError("there is no data"))
+    w = Vector{Float64}(undef, n)
+    y = Vector{Float64}(undef, n)
+    used = 0
+    n_missing = 0
+    n_negw = 0; first_negw = 0
+    n_nonfinite = 0; first_nonfinite = 0
+    for (row, (wi, yi)) in enumerate(zip(wcol, ycol))
+        if ismissing(wi) || ismissing(yi)
+            n_missing += 1
+            continue
+        end
+        if !(wi isa Real && yi isa Real)
+            throw(ArgumentError("row $row: the weight and income must be real numbers, but they are a $(typeof(wi)) and a $(typeof(yi))"))
+        end
+        if !(isfinite(wi) && isfinite(yi))
+            n_nonfinite += 1
+            first_nonfinite == 0 && (first_nonfinite = row)
+            continue
+        end
+        if wi < 0
+            n_negw += 1
+            first_negw == 0 && (first_negw = row)
+            continue
+        end
+        used += 1
+        w[used] = wi
+        y[used] = yi
+    end
+    if n_nonfinite > 0
+        throw(ArgumentError("$n_nonfinite rows have a weight or income that is NaN or infinite; the first is row $first_nonfinite"))
+    end
+    if n_negw > 0
+        throw(ArgumentError("$n_negw rows have a negative weight; the first is row $first_negw. Negative weights are not allowed. (Chi-square reweighting can produce them: use a bounded distance function instead.)"))
+    end
+    if n_missing > 0 && !skip_missing
+        throw(ArgumentError("$n_missing of $n rows have a missing weight or income. Pass `skip_missing=true` to leave them out; the number left out is then reported in the result's `diagnostics`."))
+    end
+    used > 0 || throw(ArgumentError("every row has a missing weight or income"))
+    resize!(w, used)
+    resize!(y, used)
+    p = sortperm(y)
+    w = w[p]
+    y = y[p]
+    population = sum(w)
+    population > 0 || throw(ArgumentError("the weights sum to zero"))
+    n_zero_weight = count(iszero, w)
+    n_negative_income = 0; negpop = 0.0
+    n_zero_income = 0; zeropop = 0.0
+    for i in eachindex(y)
+        if y[i] < 0
+            n_negative_income += 1
+            negpop += w[i]
+        elseif y[i] == 0
+            n_zero_income += 1
+            zeropop += w[i]
+        end
+    end
+    diag = InputDiagnostics(n, n_missing, used, n_zero_weight,
+                            n_negative_income, n_zero_income,
+                            population, negpop, zeropop)
+    return SortedData(w, y, diag)
+end
+
+function require_positive(s::SortedData, what::String)
+    d = s.diagnostics
+    nbad = d.n_negative_income + d.n_zero_income
+    if nbad > 0
+        throw(ArgumentError("$what need every income to be positive, but $(d.n_negative_income) incomes are negative and $(d.n_zero_income) are zero (weighted population $(d.negative_income_population + d.zero_income_population)). When comparing model runs, compute these measures on the observations whose income is positive in every run: see `positive_in_all`."))
+    end
+end
+
+function check_line(line::Real)
+    (isfinite(line) && line > 0) || throw(ArgumentError("the poverty line must be positive and finite; got $line"))
+    return Float64(line)
+end
+
+function check_parameters(ps, name::String; nonnegative::Bool = true) :: Vector{Float64}
+    out = Float64.(collect(ps))
+    for p in out
+        isfinite(p) || throw(ArgumentError("$name must be finite; got $p"))
+        (nonnegative && p < 0) && throw(ArgumentError("$name must not be negative; got $p"))
+    end
+    return out
+end
+
+# ---------------------------------------------------------------------------
+# internal calculations on sorted data
+# ---------------------------------------------------------------------------
+
+# Gini coefficient of y, which must be sorted ascending. Twice the area
+# between the Lorenz curve and the diagonal, by the trapezium rule; this is
+# exact for grouped data.
+function gini_sorted(w::AbstractVector{Float64}, y::AbstractVector{Float64}) :: Float64
+    W = sum(w)
+    Y = sum(w .* y)
+    Y > 0 || throw(DomainError(Y, "the Gini coefficient needs positive total income"))
     lorenz = 0.0
-    nrows = size( data )[1]
-    if nrows == 0
-        return 0.0
+    cum = 0.0
+    for i in eachindex(w, y)
+        wy = w[i] * y[i]
+        cum += wy
+        lorenz += w[i] * (2.0 * cum - wy)
     end
-    lastr = data[nrows,:]
+    return 1.0 - lorenz / (Y * W)
+end
+
+# Split sorted data into `numbins` groups of exactly equal population. See
+# `binify`.
+function binify_sorted(s::SortedData, numbins::Integer) :: Matrix{Float64}
+    numbins >= 1 || throw(ArgumentError("numbins must be at least 1; got $numbins"))
+    w, y = s.w, s.y
+    nrows = length(y)
+    total_population = s.diagnostics.population
+    total_income = sum(w .* y)
+    total_income > 0 || throw(DomainError(total_income, "income shares need positive total income"))
+    out = zeros(numbins, 4)
+    binpop = total_population / numbins
+    tol = total_population * sqrt(eps(Float64)) # weight within this of a boundary counts as on it
+    bno = 1
+    popaccum = 0.0
+    incomeaccum = 0.0
+    bin_popn = 0.0
+    bin_income = 0.0
     for row in 1:nrows
-        lorenz += data[row, WEIGHT]*((2.0*data[row,INCOME_ACCUM]) - data[row,WEIGHTED_INCOME])
-    end
-    return 1.0-(lorenz/lastr[INCOME_ACCUM])/lastr[POPN_ACCUM]
-end
-
-"""
-generate a subset of one of our datasets with just the elements whose incomes
-are below the line. Probably possible in 1 line, once I get the hang of this
-a bit more.
-"""
-function make_all_below_line( data :: Matrix, line :: Real ) :: Matrix
-    nrows = size( data )[1]
-    ncols = size( data )[2]
-    T = eltype( data )
-    outa = zeros( T, nrows, ncols )
-    @assert ncols == 5 "data should have 5 cols"
-    nout = 0
-    for row in 1:nrows
-        if data[row,INCOME] < line
-            nout += 1
-            outa[ nout, : ] .= data[row,:]
+        x = y[row]
+        remaining = w[row]
+        while (remaining > 0) && (bno <= numbins)
+            room = bno * binpop - popaccum # population still needed to fill this bin
+            if (bno == numbins) || (remaining < room - tol)
+                take = remaining # all of what's left of this unit fits in this bin
+            else
+                take = max(room, 0.0) # fill this bin; the rest goes in the next
+            end
+            popaccum += take
+            incomeaccum += take * x
+            bin_popn += take
+            bin_income += take * x
+            remaining -= take
+            if remaining <= tol
+                remaining = 0.0
+            end
+            if (bno < numbins) && (take == max(room, 0.0))
+                # bin full: record it and move on
+                out[bno, 1] = bno / numbins
+                out[bno, 2] = incomeaccum / total_income
+                out[bno, 3] = x
+                out[bno, 4] = bin_popn > 0 ? bin_income / bin_popn : x
+                bno += 1
+                bin_popn = 0.0
+                bin_income = 0.0
+            end
         end
     end
-    return outa[1:nout,:]
+    out[numbins, 1] = 1.0
+    out[numbins, 2] = incomeaccum / total_income
+    out[numbins, 3] = y[nrows]
+    out[numbins, 4] = bin_popn > 0 ? bin_income / bin_popn : y[nrows]
+    return out
 end
 
+# ---------------------------------------------------------------------------
+# public functions
+# ---------------------------------------------------------------------------
+
+const DATA_ARGUMENTS_DOC = """
+The data can be given in three ways:
+
+* a vector of incomes, with an optional vector of `weights` (equal weights if
+  omitted);
+* a matrix, with the weights in column `weightcol` (default 1) and incomes in
+  column `incomecol` (default 2);
+* any Tables.jl table, such as a DataFrame, with the names of the weight and
+  income columns as `weightcol` and `incomecol` (both required).
+
+Weights must be non-negative and incomes finite, or an `ArgumentError` is
+thrown. Rows with a `missing` weight or income throw an `ArgumentError` unless
+`skip_missing=true`, in which case they are left out and counted in the
+result's `diagnostics`.
+"""
 
 """
-Create a dictionary of poverty measures.
+    make_poverty(data, line; weights, weightcol, incomecol,
+                 fgt_alphas = DEFAULT_FGT_ALPHAS, skip_missing = false) -> PovertyMeasures
 
-This is based on the [World Bank's Poverty Handbook](http://documents.worldbank.org/curated/en/488081468157174849/Handbook-on-poverty-and-inequality)
-by  Haughton and Khandker.
+Poverty measures that are defined for any income, including zero and negative
+incomes: headcount, poverty gap, Foster–Greer–Thorbecke and
+Sen–Shorrocks–Thon. See [`PovertyMeasures`](@ref).
 
-Arguments:
-* `rawdata` - an nxm array of real nunbers; each row is an observation; one col should be a weight, another is income;
-   positions assumed to be 1 and 2 unless weight and incomepos are supplied
-* `line` - a poverty line, assumed same for all obs (so income is assumed to be already equivalised)
-* `foster_greer_thorndyke_alphas` - coefficients for FGT poverty measures; note that FGT(0)
-   corresponds to headcount and FGT(1) to gap; count and gap are computed directly anyway
-   but it's worth checking one against the other.
-* `growth` is (e.g.) 0.01 for 1% per period, and is used for 'time to exit' measure.
+Someone is poor if their income is strictly below `line`, which must be
+positive. Incomes are assumed to be already equivalised. Each α in
+`fgt_alphas` must be non-negative.
 
+$DATA_ARGUMENTS_DOC
 
-Output is  dictionary with an entry for each measure.
+For the Watts and Sen indices, which need positive incomes, see
+[`make_poverty_positive`](@ref).
 
-The measures are:
-
-* `headcount`;
-* `gap`;
-* `Foster Greer Thorndyke`, for each of the values in `foster_greer_thorndyke_alphas`;
-* `Watts`;
-* `time to exit`, for the supplied growth rate;
-* `Shorrocks` (the Sen-Shorrocks-Thon index: FGT(1) × (1 + Gini of the poverty gaps));
-* `Sen`.
-
-See World Bank, ch. 4.
-
+See Haughton and Khandker (2009), ch. 4, and Shorrocks (1995).
 """
-function make_poverty(
-    rawdata                       :: Matrix,
-    line                          :: Real,
-    growth                        :: Real,
-    weightpos                     :: Integer = 1,
-    incomepos                     :: Integer = 2,
-    foster_greer_thorndyke_alphas :: Vector = DEFAULT_FGT_ALPHAS ) :: PovertyMeasures
-
-    data = make_augmented( rawdata, weightpos, incomepos )
-    make_povertyinternal(
-        data = data,
-        line = line,
-        growth = growth,
-        foster_greer_thorndyke_alphas = foster_greer_thorndyke_alphas )
-end
-
-"""
-As above, but using the QueryVerse IterableTables interface
-rawdata - basically anything resembling a dataframe; see: [https://github.com/queryverse/IterableTables.jl]
-throws an exception if rawdata doesn't support iterabletable interface
-"""
-function make_poverty(
-    rawdata,
-    line                          :: Real,
-    growth                        :: Real,
-    weightcol                     :: Symbol,
-    incomecol                     :: Symbol,
-    foster_greer_thorndyke_alphas :: Vector = DEFAULT_FGT_ALPHAS,
-     ) :: PovertyMeasures
-    @assert TableTraits.isiterabletable( rawdata ) "data needs to implement IterableTables"
-    data = make_augmented( rawdata, weightcol, incomecol )
-    make_povertyinternal(
-        data = data,
-        line = line,
-        growth = growth,
-        foster_greer_thorndyke_alphas = foster_greer_thorndyke_alphas )
-end
-
-function calc_positive_inc_popn( data :: Matrix ) :: Real
-    pinc = 0.0
-    nrows = size( data )[1]
-    for r in 1:nrows
-        if data[r,INCOME] > 0
-            pinc += data[r,WEIGHT]
+function make_poverty(data, line::Real;
+                      weights = nothing, weightcol = nothing, incomecol = nothing,
+                      fgt_alphas = DEFAULT_FGT_ALPHAS,
+                      skip_missing::Bool = false) :: PovertyMeasures
+    z = check_line(line)
+    alphas = check_parameters(fgt_alphas, "FGT alphas")
+    s = sorted_data(data; weights, weightcol, incomecol, skip_missing)
+    w, y = s.w, s.y
+    W = s.diagnostics.population
+    headcount = 0.0
+    gap = 0.0
+    fgt = zeros(length(alphas))
+    for i in eachindex(y)
+        y[i] < z || break # sorted, so no-one after this is poor
+        g = (z - y[i]) / z # not capped at 1: negative incomes give g > 1
+        headcount += w[i]
+        gap += w[i] * g
+        for (k, a) in enumerate(alphas)
+            fgt[k] += w[i] * g^a
         end
     end
-    return pinc;
-end # postive_inc_population
-
-
-"""
-Internal version, once we have our datatset
-"""
-function make_povertyinternal(
-    ;
-    data                          :: Matrix,
-    line                          :: Real,
-    growth                        :: Real = 0.0,
-    foster_greer_thorndyke_alphas :: Vector = DEFAULT_FGT_ALPHAS ) :: PovertyMeasures
-    
-    @assert line > 0 "Poverty line of $line makes no sense, sorry"
-
-    nfgs = size( foster_greer_thorndyke_alphas )[1]
-    T = eltype( foster_greer_thorndyke_alphas )
-    z = zero(T)
-    pv = PovertyMeasures( 
-        z, 
-        z, 
-        z, 
-        z, 
-        z, 
-        foster_greer_thorndyke_alphas, 
-        zeros( nfgs ), 
-        z, 
-        z, 
-        z ) 
-    
-    nrows = size( data )[1]
-    ncols = size( data )[2]
-    population = data[ nrows, POPN_ACCUM ]
-    total_income = data[ nrows, INCOME_ACCUM ]
-    positive_inc_popn = calc_positive_inc_popn( data )
-    
-    @assert ncols == 5 "data should have 5 cols"
-
-    belowline = make_all_below_line( data, line )
-    nbrrows = size( belowline )[1]
-
-    pv.gini_amongst_poor = make_gini( belowline )
-    for row in 1:nbrrows
-        inc :: T= belowline[row,INCOME]
-        weight :: T = belowline[row,WEIGHT]
-        gap :: T = line - inc
-        @assert gap >= 0 "poverty gap must be postive"
-        pv.headcount  += weight
-        pv.gap  += weight*gap/line
-        if belowline[row,INCOME ] > 0
-            pv.watts  += weight*log(line/inc)
-        end
-        for p in 1:nfgs
-            fg = foster_greer_thorndyke_alphas[p]
-            pv.foster_greer_thorndyke[p] += weight*((gap/line)^fg)
-        end
-    end # main loop
-    pv.watts /= population
-    if growth > 0.0
-        pv.time_to_exit = pv.watts/growth
+    headcount /= W
+    gap /= W
+    fgt ./= W
+    # Gini of the gaps over the whole population, non-poor included with a
+    # gap of zero. Gaps sorted ascending are incomes sorted descending.
+    poverty_gap_gini = if gap > 0
+        gini_sorted(reverse(w), reverse(max.(z .- y, 0.0)))
+    else
+        0.0 # no-one poor: all gaps equal (zero), so their Gini is 0
     end
-    pv.gap /= population
-    pv.headcount /= population
-    pv.foster_greer_thorndyke ./= population
-    #
-    # Gini of poverty gaps; see: WB pp 74-5
-    #
-    # create a 'Gini of the Gaps'
-    # the sort routine in make_augmented does a really
-    # bad job here either because the data
-    # is mostly zeros or because it's reverse sorted
-    # (smallest income -> biggest gap)
-    # we we can just create the dataset in reverse
-    # and use that
-    gdata = zeros( T, nrows, 5 )
-    for row in 1:nrows
-        gap = max( 0.0, line - data[row,INCOME] )
-        gpos = nrows - row + 1
-        gdata[gpos,INCOME] = gap;
-        gdata[gpos,WEIGHT] = data[row,WEIGHT]
-    end
-    gdata = make_augmented( gdata, 1, 2, sort_data=false )
-    # if no-one is poor every gap is zero, and the Gini of
-    # equal values is 0 (make_gini would give 0/0 = NaN)
-    pv.poverty_gap_gini = pv.gap > 0 ? make_gini( gdata ) : zero(T)
-
-    pv.sen = pv.headcount*pv.gini_amongst_poor+pv.gap*(1.0-pv.gini_amongst_poor)
     # Sen-Shorrocks-Thon: Shorrocks (1995), Osberg & Xu (2000).
     # SST = H × (mean gap ratio among the poor) × (1 + Gini of gaps).
-    # `pv.gap` is FGT(1), the gap averaged over the whole population,
-    # which already equals H × (mean gap ratio among the poor),
-    # so it must not be multiplied by the headcount again.
-    pv.shorrocks  = pv.gap*(1.0+pv.poverty_gap_gini)
-    return pv
-end # make_poverty
+    # `gap` is FGT(1), averaged over the whole population, which already
+    # equals H × (mean gap ratio among the poor).
+    shorrocks = gap * (1.0 + poverty_gap_gini)
+    return PovertyMeasures(z, headcount, gap, alphas, fgt,
+                           poverty_gap_gini, shorrocks, s.diagnostics)
+end
 
 """
-Make a wee dict with :theil_between and :theil_within
-See WB eqns 6.7/6.8.
-TODO
-1. there are some papers on decomposing Atkinson, but I
-don't understand them ..
-2. the over time 3-part version
+    make_poverty_positive(data, line; weights, weightcol, incomecol,
+                          skip_missing = false) -> PovertyMeasuresPositive
 
- popindc : Inequal for the population as a whole
- subindices : an array of dics, one for each subgroup of interest
+Poverty measures that need every income to be positive: the Watts and Sen
+indices. See [`PovertyMeasuresPositive`](@ref). Throws an `ArgumentError` if
+any income is zero or negative.
+
+When comparing model runs, compute these on the observations whose income is
+positive in every run, so that every run is measured on the same population:
+see [`positive_in_all`](@ref).
+
+$DATA_ARGUMENTS_DOC
+
+See Haughton and Khandker (2009), ch. 4.
 """
-function add_decomposed_theil( popindc :: InequalityMeasures, subindices :: Vector{InequalityMeasures} ) :: NamedTuple
-    popn = popindc.total_population 
-    income = popindc.total_income 
-    avinc = popindc.average_income 
+function make_poverty_positive(data, line::Real;
+                               weights = nothing, weightcol = nothing, incomecol = nothing,
+                               skip_missing::Bool = false) :: PovertyMeasuresPositive
+    z = check_line(line)
+    s = sorted_data(data; weights, weightcol, incomecol, skip_missing)
+    require_positive(s, "The Watts and Sen indices")
+    w, y = s.w, s.y
+    W = s.diagnostics.population
+    npoor = 0
+    headcount = 0.0
+    gap = 0.0
+    watts = 0.0
+    for i in eachindex(y)
+        y[i] < z || break
+        npoor = i
+        headcount += w[i]
+        gap += w[i] * (z - y[i]) / z
+        watts += w[i] * log(z / y[i])
+    end
+    headcount /= W
+    gap /= W
+    watts /= W
+    gini_amongst_poor = if headcount > 0
+        gini_sorted(view(w, 1:npoor), view(y, 1:npoor))
+    else
+        0.0
+    end
+    sen = headcount * gini_amongst_poor + gap * (1.0 - gini_amongst_poor)
+    return PovertyMeasuresPositive(z, watts, gini_amongst_poor, sen, s.diagnostics)
+end
+
+"""
+    time_to_exit(watts, growth)
+    time_to_exit(p::PovertyMeasuresPositive, growth)
+
+Morduch's (1998) average exit time: the number of periods it would take, on
+average over the whole population (the non-poor counting as zero), for
+everyone to reach the poverty line if every income grew at `growth` per
+period. It is `watts / growth`.
+
+`growth` is a continuously compounded rate. For a per-period rate `r` (0.05 for
+5%), pass `log(1 + r)`. To average over the poor only, divide the result by
+the headcount.
+"""
+function time_to_exit(watts::Real, growth::Real)
+    (isfinite(growth) && growth > 0) || throw(ArgumentError("growth must be positive and finite; got $growth"))
+    return watts / growth
+end
+
+time_to_exit(p::PovertyMeasuresPositive, growth::Real) = time_to_exit(p.watts, growth)
+
+"""
+    make_inequality(data; weights, weightcol, incomecol,
+                    skip_missing = false) -> InequalityMeasures
+
+Inequality measures that are defined for any income, provided total income is
+positive: Gini, Hoover and Palma, plus the median, totals and deciles. See
+[`InequalityMeasures`](@ref).
+
+Throws a `DomainError` if total income, or the income share of the bottom 40%
+(needed for the Palma), is not positive.
+
+$DATA_ARGUMENTS_DOC
+
+For Theil, generalised entropy and Atkinson indices, which need positive
+incomes, see [`make_inequality_positive`](@ref).
+
+See Haughton and Khandker (2009), chs. 5 and 6, and Cobham and Sumner (2014)
+on the Palma.
+"""
+function make_inequality(data;
+                         weights = nothing, weightcol = nothing, incomecol = nothing,
+                         skip_missing::Bool = false) :: InequalityMeasures
+    s = sorted_data(data; weights, weightcol, incomecol, skip_missing)
+    w, y = s.w, s.y
+    W = s.diagnostics.population
+    Y = sum(w .* y)
+    Y > 0 || throw(DomainError(Y, "inequality measures need positive total income"))
+    ybar = Y / W
+    gini = gini_sorted(w, y)
+    hoover = sum(w .* abs.(y .- ybar)) / (2.0 * Y)
+    deciles = binify_sorted(s, 10)
+    bottom40 = deciles[4, 2]
+    bottom40 > 0 || throw(DomainError(bottom40, "the Palma ratio needs the bottom 40% to have a positive income share"))
+    palma = (1.0 - deciles[9, 2]) / bottom40
+    median = deciles[5, 3]
+    return InequalityMeasures(gini, hoover, palma, median, Y, ybar, W,
+                              deciles, s.diagnostics)
+end
+
+"""
+    make_inequality_positive(data; weights, weightcol, incomecol,
+                             atkinson_es = DEFAULT_ATKINSON_ES,
+                             generalised_entropy_alphas = DEFAULT_ENTROPIES,
+                             skip_missing = false) -> InequalityMeasuresPositive
+
+Inequality measures that need every income to be positive: Theil L and T,
+generalised entropy GE(α) and Atkinson A(ε). See
+[`InequalityMeasuresPositive`](@ref). Throws an `ArgumentError` if any income is
+zero or negative.
+
+Each ε must be non-negative. Any finite α is allowed; α = 0 and α = 1 give
+Theil L and Theil T.
+
+When comparing model runs, compute these on the observations whose income is
+positive in every run, so that every run is measured on the same population:
+see [`positive_in_all`](@ref).
+
+$DATA_ARGUMENTS_DOC
+
+See Haughton and Khandker (2009), ch. 6, and Cowell (2011).
+"""
+function make_inequality_positive(data;
+                                  weights = nothing, weightcol = nothing, incomecol = nothing,
+                                  atkinson_es = DEFAULT_ATKINSON_ES,
+                                  generalised_entropy_alphas = DEFAULT_ENTROPIES,
+                                  skip_missing::Bool = false) :: InequalityMeasuresPositive
+    es = check_parameters(atkinson_es, "Atkinson ε values")
+    alphas = check_parameters(generalised_entropy_alphas, "generalised entropy α values"; nonnegative = false)
+    s = sorted_data(data; weights, weightcol, incomecol, skip_missing)
+    require_positive(s, "Theil, generalised entropy and Atkinson indices")
+    w, y = s.w, s.y
+    W = s.diagnostics.population
+    Y = sum(w .* y)
+    ybar = Y / W
+    r = y ./ ybar # incomes relative to the mean
+    theil_l = -sum(w .* log.(r)) / W
+    theil_t = sum(w .* r .* log.(r)) / W
+    ge = map(alphas) do a
+        if a == 0
+            theil_l
+        elseif a == 1
+            theil_t
+        else
+            (sum(w .* r .^ a) / W - 1.0) / (a * (a - 1.0))
+        end
+    end
+    atk = map(es) do e
+        if e == 1
+            1.0 - exp(sum(w .* log.(r)) / W) # 1 - geometric mean / mean
+        else
+            1.0 - (sum(w .* r .^ (1.0 - e)) / W)^(1.0 / (1.0 - e))
+        end
+    end
+    return InequalityMeasuresPositive(es, atk, alphas, ge, theil_l, theil_t,
+                                      Y, ybar, W, s.diagnostics)
+end
+
+"""
+    make_gini(data; weights, weightcol, incomecol, skip_missing = false) -> Float64
+
+The Gini coefficient on its own. Throws a `DomainError` if total income is not
+positive.
+
+$DATA_ARGUMENTS_DOC
+"""
+function make_gini(data;
+                   weights = nothing, weightcol = nothing, incomecol = nothing,
+                   skip_missing::Bool = false) :: Float64
+    s = sorted_data(data; weights, weightcol, incomecol, skip_missing)
+    return gini_sorted(s.w, s.y)
+end
+
+"""
+    binify(data, numbins; weights, weightcol, incomecol, skip_missing = false) -> Matrix
+
+Split the data, sorted by income, into `numbins` groups of exactly equal
+population: for example deciles, or points for a Lorenz curve. A unit whose
+weight straddles a boundary is split between the two groups in proportion, so
+every group holds exactly `1/numbins` of the population.
+
+Returns a `numbins`×4 matrix:
+
+1. cumulative population share at the top of the group (`k/numbins`);
+2. cumulative income share at the top of the group (a Lorenz curve point);
+3. the income of the unit at the top boundary of the group;
+4. the mean income in the group.
+
+Throws a `DomainError` if total income is not positive.
+
+$DATA_ARGUMENTS_DOC
+"""
+function binify(data, numbins::Integer;
+                weights = nothing, weightcol = nothing, incomecol = nothing,
+                skip_missing::Bool = false) :: Matrix{Float64}
+    s = sorted_data(data; weights, weightcol, incomecol, skip_missing)
+    return binify_sorted(s, numbins)
+end
+
+"""
+    positive_in_all(runs::AbstractMatrix) -> BitVector
+    positive_in_all(run1, run2, ...) -> BitVector
+
+Which observations have a positive income in every run. Give the incomes
+either as a matrix with one column per run, or as one vector per run.
+Observations must be in the same order in every run.
+
+Use the result to select the observations for
+[`make_poverty_positive`](@ref) and [`make_inequality_positive`](@ref), so that
+every run is measured on the same population. Report how many observations,
+and what weighted population, this leaves out.
+"""
+function positive_in_all(runs::AbstractMatrix) :: BitVector
+    return positive_in_all(eachcol(runs)...)
+end
+
+function positive_in_all(runs::AbstractVector...) :: BitVector
+    isempty(runs) && throw(ArgumentError("give the incomes for at least one run"))
+    n = length(runs[1])
+    mask = trues(n)
+    for (k, run) in enumerate(runs)
+        length(run) == n || throw(DimensionMismatch("run 1 has $n incomes but run $k has $(length(run))"))
+        for (i, y) in enumerate(run)
+            (y isa Real && isfinite(y)) || throw(ArgumentError("run $k, row $i: the income must be a finite real number; got $y"))
+            mask[i] &= y > 0
+        end
+    end
+    return mask
+end
+
+"""
+    add_decomposed_theil(population, subgroups) -> NamedTuple
+
+Decompose Theil L and Theil T into within-group and between-group parts.
+`population` is the [`InequalityMeasuresPositive`](@ref) for the whole
+population and `subgroups` a vector of them, one for each group. The groups must
+cover the whole population exactly once, or an `ArgumentError` is thrown.
+
+Returns `(between_l, within_l, between_t, within_t)`. The within and between
+parts add up to the population's index.
+
+See Haughton and Khandker (2009), eqns. 6.7 and 6.8.
+"""
+function add_decomposed_theil(popindc::InequalityMeasuresPositive,
+                              subindices::AbstractVector{InequalityMeasuresPositive}) :: NamedTuple
+    popn = popindc.population
+    income = popindc.total_income
+    avinc = popindc.average_income
     within_l = 0.0
     within_t = 0.0
-    
     between_l = 0.0
     between_t = 0.0
     totalpop = 0.0
     totalinc = 0.0
     for ind in subindices
-        popshare = ind.total_population/popn
-        incshare = ind.total_income/income
+        popshare = ind.population / popn
+        incshare = ind.total_income / income
         totalpop += popshare
         totalinc += incshare
-
-        within_l += ind.theil_l*popshare
-        between_l += popshare*log(avinc/ind.average_income)
-
-        within_t += ind.theil_t*incshare
-        between_t += incshare*log(incshare/popshare)
+        within_l += ind.theil_l * popshare
+        between_l += popshare * log(avinc / ind.average_income)
+        within_t += ind.theil_t * incshare
+        between_t += incshare * log(incshare / popshare)
     end
-    @assert totalpop ≈ 1.0
-    @assert totalinc ≈ 1.0
-    @assert within_l+between_l ≈ popindc.theil_l  "within_l=$(within_l) between_l=$(between_l) ≈ popindc.theil_l=$(popindc.theil_l) "   
-    @assert within_t+between_t ≈ popindc.theil_t "within_t=$(within_t) between_t=$(between_t) ≈ popindc.theil_t=$(popindc.theil_t) "    
-    ( between_l = between_l, within_l = within_l,  between_t = between_t, within_t = within_t)
-end
-
-"""
-Make a struct of inequality measures.
-This is mainly taken from chs 5 and 6 of the World Bank book.
-
-1. `rawdata` a matrix with cols with weights and incomes
-2. `atkinson_es` inequality aversion values for the Atkinson indexes
-3. `generalised_entropy_alphas`
-4. `weightpos` - column with weights
-5. `incomepos` - column with incomes
-
-
-Returned is a Dict of inequality measures with:
-
-* `Gini`;
-* `Atkinson`, for each value in `atkinson_es`;
-* `Theil`;
-* `generalised_entropy`;
-* `Hoover`;
-* `Theil`;
-* `Palma`.
-
-See WB chs 5 an 6, and Cobham and Sumner on the Palma.
-
-Also in the struct are:
-
-* `total_income`
-* `total_population`
-* `average_income`
-* `deciles`.
-
-
-"""
-function make_inequality(
-    rawdata                    :: Matrix,
-    weightpos                  :: Integer = 1,
-    incomepos                  :: Integer = 2,
-    atkinson_es                :: Vector{<:AbstractFloat} = DEFAULT_ATKINSON_ES,
-    generalised_entropy_alphas :: Vector{<:AbstractFloat} = DEFAULT_ENTROPIES ) :: InequalityMeasures
-    data = make_augmented( rawdata, weightpos, incomepos )
-    return make_inequalityinternal(
-        data = data,
-        atkinson_es = atkinson_es,
-        generalised_entropy_alphas = generalised_entropy_alphas
-    )
-end
-
-"""
-As above but using the iterable table interface; see: https://github.com/queryverse/IterableTables.jl
-weightcol and incomecol are names of columns
-"""
-function make_inequality(
-    rawdata,
-    weightcol                  :: Symbol,
-    incomecol                  :: Symbol,
-    atkinson_es                :: Vector{<:AbstractFloat} = DEFAULT_ATKINSON_ES,
-    generalised_entropy_alphas :: Vector{<:AbstractFloat} = DEFAULT_ENTROPIES ) :: InequalityMeasures
-    @assert TableTraits.isiterabletable( rawdata ) "data needs to implement IterableTables"
-    data = make_augmented( rawdata, weightcol, incomecol )
-    return make_inequalityinternal(
-        data = data,
-        atkinson_es = atkinson_es,
-        generalised_entropy_alphas = generalised_entropy_alphas
-    )
-
-end
-
-"""
-Chop a dataset with populations and incomes
-into numbins groups in a form suitable for
-e.g. a Gini curve.
-* col1 is cumulative population,
-*    2 cumulative income/whatever,
-*    3 threshold income level.
-"""
-function binify(
-    rawdata   :: Matrix,
-    numbins   :: Integer,
-    weightpos :: Integer = 1,
-    incomepos :: Integer = 2 ) :: Matrix
-    data = make_augmented( rawdata, weightpos, incomepos )
-    return binifyinternal( data, numbins )
-end
-
-"""
-As above, but using any DataFrame like thing that supports the TableTraits.isiterabletable interface
-"""
-function binify(
-    rawdata,
-    numbins   :: Integer,
-    weightcol :: Symbol,
-    incomecol :: Symbol ) :: Matrix
-    @assert TableTraits.isiterabletable( rawdata ) "data needs to implement IterableTables"
-    data = make_augmented( rawdata, weightcol, incomecol )
-    return binifyinternal( data, numbins )
-end
-
-"""
-Split sorted, accumulated `data` (see `make_augmented`) into `numbins` groups of
-exactly equal population. A unit (household) whose weight straddles a boundary is
-split between the two groups in proportion, so every group holds exactly
-1/numbins of the population. Returns a numbins×4 matrix:
-
-1. cumulative population share at the top of the group (k/numbins);
-2. cumulative income share at the top of the group (a Lorenz curve point);
-3. the income of the unit at the top boundary of the group;
-4. the mean income in the group.
-
-Previously a straddling unit went wholly into the lower group, so group sizes
-varied with which units sat on the boundaries. That made comparisons of group
-means between two runs unreliable: e.g. the top decile's mean could rise when
-nobody's income did.
-"""
-function binifyinternal(
-    data      :: Matrix,
-    numbins   :: Integer ) :: Matrix
-    T = eltype( data )
-    nrows = size( data )[1]
-    out = zeros( T, numbins, 4 )
-    if nrows == 0
-        return out
+    if !(totalpop ≈ 1.0 && totalinc ≈ 1.0)
+        throw(ArgumentError("the subgroups do not add up to the population: they hold $(totalpop) of its population and $(totalinc) of its income"))
     end
-    total_population = data[ nrows, POPN_ACCUM ]
-    total_income = data[ nrows, INCOME_ACCUM ]
-    binpop = total_population/numbins
-    tol = total_population*sqrt(eps(T)) # weight within this of a boundary counts as on it
-    bno = 1
-    popaccum = zero(T)
-    incomeaccum = zero(T)
-    bin_popn = zero(T)
-    bin_income = zero(T)
-    for row in 1:nrows
-        w = data[row,WEIGHT]
-        x = data[row,INCOME]
-        remaining = w
-        while (remaining > 0) && (bno <= numbins)
-            room = bno*binpop - popaccum # population still needed to fill this bin
-            if (bno == numbins) || (remaining < room - tol)
-                take = remaining # all of what's left of this unit fits in this bin
-            else
-                take = max( room, zero(T)) # fill this bin; the rest goes in the next
-            end
-            popaccum += take
-            incomeaccum += take*x
-            bin_popn += take
-            bin_income += take*x
-            remaining -= take
-            if remaining <= tol
-                remaining = zero(T)
-            end
-            if (bno < numbins) && (take == max( room, zero(T)))
-                # bin full: record it and move on
-                out[bno,1] = bno/numbins
-                out[bno,2] = incomeaccum/total_income
-                out[bno,3] = x
-                out[bno,4] = bin_popn > 0 ? bin_income/bin_popn : x
-                bno += 1
-                bin_popn = zero(T)
-                bin_income = zero(T)
-            end
-        end
+    if !(within_l + between_l ≈ popindc.theil_l && within_t + between_t ≈ popindc.theil_t)
+        throw(ArgumentError("the decomposition does not add up, so the subgroups are not a partition of the population: Theil L $(popindc.theil_l) vs $(within_l + between_l); Theil T $(popindc.theil_t) vs $(within_t + between_t)"))
     end
-    out[numbins,1] = one(T)
-    out[numbins,2] = incomeaccum/total_income
-    out[numbins,3] = data[nrows,INCOME]
-    out[numbins,4] = bin_popn > 0 ? bin_income/bin_popn : data[nrows,INCOME]
-    return out
+    return (between_l = between_l, within_l = within_l,
+            between_t = between_t, within_t = within_t)
 end
 
-"""
-Make a dictionary of inequality measures.
-This is mainly taken from chs 5 and 6 of the World Bank book.
-
-1. `rawdata` a matrix with cols with weights and incomes
-2. `atkinson_es` inequality aversion values for the Atkinson indexes
-3. `generalised_entropy_alphas`
-4. `weightpos` - column with weights
-5. `incomepos` - column with incomes
-
-"""
-function make_inequalityinternal(
-    ;
-    data                       :: Matrix,
-    atkinson_es                :: Vector = DEFAULT_ATKINSON_ES,
-    generalised_entropy_alphas :: Vector = DEFAULT_ENTROPIES ) :: InequalityMeasures
-    nrows = size( data )[1]
-    ncols = size( data )[2]
-    @assert ncols == 5 "data should have 5 cols but has $ncols"
-    T = eltype( generalised_entropy_alphas )
-    z = zero(T)
-    nats = size( atkinson_es )[1]
-    neps = size( generalised_entropy_alphas )[1]
-    iq =InequalityMeasures( 
-        atkinson_es, 
-        [i == 1.0 ? 1.0 : 0.0 for i in atkinson_es], 
-        generalised_entropy_alphas, 
-        zeros(T,neps),
-        z,
-        z,
-        z,
-        z,
-        z,
-        z,
-        z,
-        z,
-        z,
-        zeros( T, 10, 3 ),
-        0 )
-        
-    # initialise atkinsons; 1 for e = 1 0 otherwise
-    
-    iq.gini = make_gini( data )
-    positive_inc_popn = calc_positive_inc_popn( data )
-    total_income = data[nrows,INCOME_ACCUM]
-    total_population = data[nrows,POPN_ACCUM]
-    y_bar = total_income/total_population
-    iq.total_income = total_income
-    iq.total_population = total_population
-    iq.average_income = y_bar
-    popsharelast = 0.0
-    incomelast = 0.0
-    for row in 1:nrows
-        income = data[row,INCOME]
-        weight = data[row,WEIGHT]
-        y_yb  :: T = income/y_bar
-        yb_y  :: T = y_bar/income
-        iq.hoover += weight*abs( income - y_bar )
-        # atkinson kinda sorta needs
-        # to be over +ives only since otherwise atk(1) = 1 always
-        # since the inner sum goes to 0
-        if income > 0.0
-	    for i in 1:neps
-            	alpha :: T = iq.generalised_entropy_alphas[i]
-            	iq.generalised_entropy[i] += weight*(y_yb^alpha)
-            end # entropies
-            ln_y_yb :: T = log( y_yb )
-            ln_yb_y :: T = log( yb_y )
-            iq.theil_l += weight*ln_yb_y
-            iq.theil_t += weight*y_yb*ln_y_yb
-            for i in 1:nats
-                es :: T = iq.atkinson_es[i]
-                if es != 1.0
-                    iq.atkinson[i] += weight*(y_yb^(1.0-es))
-                else
-                    iq.atkinson[i] *= (income)^(weight/positive_inc_popn)
-                end # e = 1 case
-            end # atkinsons
-        else
-            iq.negative_or_zero_income_count += weight
-        end # positive income
-    end # main loop
-    
-    @assert (iq.negative_or_zero_income_count + positive_inc_popn) ≈ iq.total_population "nzc $(iq.negative_or_zero_income_count) pip $positive_inc_popn tp $(iq.total_population)"
-    deciles = binify( data, 10 )
-    iq.median = deciles[5,3]
-    # top 10/bottom 40
-    if deciles[4,2] > 0
-        iq.palma = (1.0-deciles[9,2])/deciles[4,2]
-    end
-    iq.deciles = deciles
-    iq.hoover /= 2.0*total_income
-    for i in 1:neps
-        alpha :: T = iq.generalised_entropy_alphas[i]
-        aq :: T = (1.0/(alpha*(alpha-1.0)))
-        iq.generalised_entropy[i] =
-            aq*((iq.generalised_entropy[i]/iq.total_population)-1.0)
-    end # entropies
-    for i in 1:nats
-        es :: T = iq.atkinson_es[i]
-        if es != 1.0
-            iq.atkinson[i] = 1.0 - ( iq.atkinson[i]/positive_inc_popn)^(1.0/(1.0-es))
-        else
-            iq.atkinson[i] = 1.0 - ( iq.atkinson[i]/y_bar )
-        end # e = 1
-    end
-    iq.theil_l /= positive_inc_popn
-    iq.theil_t /= positive_inc_popn
-    return iq
-end # make_inequalityinternal
-
-end
+end # module
