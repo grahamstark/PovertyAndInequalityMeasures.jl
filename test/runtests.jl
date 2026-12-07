@@ -133,11 +133,20 @@ end
     @test isapprox( country_c_pov.foster_greer_thorndyke[ 5 ], 0.0136000, atol = TOL )
     @test isapprox( country_c_pov.foster_greer_thorndyke[ 6 ], 0.0057192, atol = TOL )
     @test isapprox( country_c_pov.sen , 0.0900000, atol = TOL )
-    @test isapprox( country_c_pov.shorrocks , 0.0625000, atol = TOL )
+    # SST = FGT(1) × (1 + Gini of gaps) = 0.08 × 1.5625 = 0.125
+    # (version 1 wrongly multiplied by the headcount, giving 0.0625)
+    @test isapprox( country_c_pov.shorrocks , 0.1250000, atol = TOL )
+    @test country_c_pov.shorrocks ≈ country_c_pov.gap*(1+country_c_pov.poverty_gap_gini)
     @test isapprox( country_c_pov.watts , 0.0877442, atol = TOL )
     @test isapprox( country_c_pov.time_to_exit , 1.7548846, atol = TOL )
     @test isapprox( country_c_pov.gini_amongst_poor , 0.0238095, atol = TOL )
     @test isapprox( country_c_pov.poverty_gap_gini , 0.5625000, atol = TOL )
+    # no-one poor: every gap-based measure is 0, not NaN
+    nopoor = make_poverty( country_c, 50.0, growth )
+    @test nopoor.headcount == 0
+    @test nopoor.poverty_gap_gini == 0
+    @test nopoor.shorrocks == 0
+    @test nopoor.sen == 0
 end # poverty testset
 
 #

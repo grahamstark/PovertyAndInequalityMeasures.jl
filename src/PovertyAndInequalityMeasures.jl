@@ -243,7 +243,7 @@ The measures are:
 * `Foster Greer Thorndyke`, for each of the values in `foster_greer_thorndyke_alphas`;
 * `Watts`;
 * `time to exit`, for the supplied growth rate;
-* `Shorrocks`;
+* `Shorrocks` (the Sen-Shorrocks-Thon index: FGT(1) × (1 + Gini of the poverty gaps));
 * `Sen`.
 
 See World Bank, ch. 4.
@@ -378,10 +378,17 @@ function make_povertyinternal(
         gdata[gpos,WEIGHT] = data[row,WEIGHT]
     end
     gdata = make_augmented( gdata, 1, 2, sort_data=false )
-    pv.poverty_gap_gini = make_gini( gdata )
+    # if no-one is poor every gap is zero, and the Gini of
+    # equal values is 0 (make_gini would give 0/0 = NaN)
+    pv.poverty_gap_gini = pv.gap > 0 ? make_gini( gdata ) : zero(T)
 
     pv.sen = pv.headcount*pv.gini_amongst_poor+pv.gap*(1.0-pv.gini_amongst_poor)
-    pv.shorrocks  = pv.headcount*pv.gap*(1.0+pv.poverty_gap_gini)
+    # Sen-Shorrocks-Thon: Shorrocks (1995), Osberg & Xu (2000).
+    # SST = H × (mean gap ratio among the poor) × (1 + Gini of gaps).
+    # `pv.gap` is FGT(1), the gap averaged over the whole population,
+    # which already equals H × (mean gap ratio among the poor),
+    # so it must not be multiplied by the headcount again.
+    pv.shorrocks  = pv.gap*(1.0+pv.poverty_gap_gini)
     return pv
 end # make_poverty
 
