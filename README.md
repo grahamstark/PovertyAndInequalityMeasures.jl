@@ -6,4 +6,6 @@ The measures are mostly taken from chs. 4-6 of the World Banks' [Handbook on Pov
 
 [![Stable](https://img.shields.io/badge/docs-stable-blue.svg)](https://grahamstark.github.io/PovertyAndInequalityMeasures.jl/stable)
 [![Dev](https://img.shields.io/badge/docs-dev-blue.svg)](https://grahamstark.github.io/PovertyAndInequalityMeasures.jl/dev)
+[![CI](https://github.com/grahamstark/PovertyAndInequalityMeasures.jl/actions/workflows/CI.yml/badge.svg)](https://github.com/grahamstark/PovertyAndInequalityMeasures.jl/actions/workflows/CI.yml)
+[![Documentation](https://github.com/grahamstark/PovertyAndInequalityMeasures.jl/actions/workflows/Documenter.yml/badge.svg)](https://github.com/grahamstark/PovertyAndInequalityMeasures.jl/actions/workflows/Documenter.yml)
 
